@@ -8,7 +8,7 @@ from typing import Dict, Any, List, Optional
 import streamlit as st
 import yaml
 
-# Optional imports – wrapped in try/except in LLM manager
+# Optional LLM SDKs – handled gracefully if missing
 try:
     from openai import OpenAI
 except Exception:
@@ -78,6 +78,7 @@ def get_i18n_dict() -> Dict[str, Dict[str, str]]:
         "tab_agents": {"en": "Agent Runner", "zh-tw": "代理人執行器"},
         "tab_dashboard": {"en": "Dashboard", "zh-tw": "儀表板"},
         "tab_notes": {"en": "AI Note Keeper", "zh-tw": "AI 筆記管家"},
+        "tab_config": {"en": "Config Files (SKILL & Agents)", "zh-tw": "設定檔管理（SKILL 與 Agents）"},
         "sidebar_language": {"en": "Language", "zh-tw": "語言"},
         "sidebar_theme": {"en": "Theme", "zh-tw": "主題"},
         "sidebar_style": {"en": "Painter Style", "zh-tw": "畫風樣式"},
@@ -121,6 +122,12 @@ def get_i18n_dict() -> Dict[str, Dict[str, str]]:
         "magic_actions": {"en": "AI Action Items", "zh-tw": "AI 行動清單"},
         "keywords_input": {"en": "Keywords (comma separated)", "zh-tw": "關鍵字（以逗號分隔）"},
         "keyword_color": {"en": "Keyword color", "zh-tw": "關鍵字顏色"},
+        "config_skill_section": {"en": "SKILL.md Editor", "zh-tw": "SKILL.md 編輯"},
+        "config_agents_section": {"en": "agents.yaml Editor", "zh-tw": "agents.yaml 編輯"},
+        "config_upload": {"en": "Upload", "zh-tw": "上傳"},
+        "config_save": {"en": "Save to workspace", "zh-tw": "儲存到工作空間"},
+        "config_download": {"en": "Download", "zh-tw": "下載"},
+        "config_reload": {"en": "Reload from file", "zh-tw": "重新載入檔案"},
     }
 
 
@@ -150,6 +157,13 @@ def init_session_state():
         st.session_state["note_content"] = ""
     if "note_view_mode" not in st.session_state:
         st.session_state["note_view_mode"] = "markdown"
+    if "uploaded_docs_raw" not in st.session_state:
+        st.session_state["uploaded_docs_raw"] = []
+    if "skill_md_text" not in st.session_state:
+        st.session_state["skill_md_text"] = load_text_file("SKILL.md")
+    if "agents_yaml_text" not in st.session_state:
+        # preserve original YAML formatting
+        st.session_state["agents_yaml_text"] = load_text_file("agents.yaml")
 
 
 def apply_theme():
@@ -208,6 +222,18 @@ def apply_theme():
     </style>
     """
     st.markdown(css, unsafe_allow_html=True)
+
+
+# ------------- FILE HELPERS ---------------------------------------------------
+
+def load_text_file(path_str: str) -> str:
+    path = Path(path_str)
+    if not path.exists():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
 
 
 # ------------- LLM PROVIDER MANAGER ------------------------------------------
@@ -272,7 +298,6 @@ class LLMProviderManager:
                 raise RuntimeError("google-generativeai package not available")
             genai.configure(api_key=api_key)
             model_obj = genai.GenerativeModel(model)
-            # join all messages into single prompt with simple roles
             joined = []
             for m in messages:
                 prefix = "System: " if m["role"] == "system" else "User: "
@@ -299,11 +324,17 @@ class LLMProviderManager:
                 system=sys_prompt.strip(),
                 messages=[{"role": "user", "content": user_content.strip()}],
             )
-            content = "".join([b.text for b in resp.content if getattr(b, "type", "") == "text"])
-            tokens_used = getattr(resp.usage, "input_tokens", 0) + getattr(resp.usage, "output_tokens", 0)
+            text_chunks = []
+            for b in resp.content:
+                if getattr(b, "type", "") == "text":
+                    text_chunks.append(b.text)
+            content = "".join(text_chunks)
+            try:
+                tokens_used = resp.usage.input_tokens + resp.usage.output_tokens
+            except Exception:
+                tokens_used = None
 
         elif provider == "grok":
-            # Use OpenAI-compatible HTTP endpoint for xAI Grok
             headers = {"Authorization": f"Bearer {api_key}"}
             json = {
                 "model": model,
@@ -338,11 +369,14 @@ class AgentExecutor:
         self.config = agents_config or {"agents": {}, "defaults": {}}
         self.defaults = self.config.get("defaults", {})
 
+    def update_config(self, cfg: Dict[str, Any]):
+        self.config = cfg or {"agents": {}, "defaults": {}}
+        self.defaults = self.config.get("defaults", {})
+
     def list_agents(self) -> List[Dict[str, Any]]:
         agents = []
         for agent_id, cfg in self.config.get("agents", {}).items():
             agents.append({"id": agent_id, **cfg})
-        # sort by skill_number if present
         agents.sort(key=lambda a: a.get("skill_number", 999))
         return agents
 
@@ -359,13 +393,25 @@ class AgentExecutor:
             raise RuntimeError(f"Unknown agent: {agent_id}")
         cfg = agents[agent_id]
         system_prompt = cfg.get("system_prompt", "")
-        model = model_override or cfg.get("default_model") or st.session_state.get("global_model", MODEL_OPTIONS[0])
+        model = (
+            model_override
+            or cfg.get("default_model")
+            or st.session_state.get("global_model", MODEL_OPTIONS[0])
+        )
         max_tokens = max_tokens or self.defaults.get("max_tokens", 12000)
-        temperature = temperature if temperature is not None else self.defaults.get("temperature", 0.2)
+        temperature = (
+            temperature
+            if temperature is not None
+            else self.defaults.get("temperature", 0.2)
+        )
 
         messages = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_input.strip() or "Use your configured behavior with the current context."},
+            {
+                "role": "user",
+                "content": user_input.strip()
+                or "Use your configured behavior with the current context.",
+            },
         ]
 
         resp = self.llm_manager.chat_completion(
@@ -388,29 +434,45 @@ class AgentExecutor:
 def render_sidebar(llm_manager: LLMProviderManager):
     with st.sidebar:
         st.markdown("### 🎨 WOW Studio")
-        lang = st.radio(t("sidebar_language"), ["en", "zh-tw"], index=0 if st.session_state["lang"] == "en" else 1,
-                        horizontal=True)
+        lang = st.radio(
+            t("sidebar_language"),
+            ["en", "zh-tw"],
+            index=0 if st.session_state["lang"] == "en" else 1,
+            horizontal=True,
+            key="lang_radio",
+        )
         st.session_state["lang"] = lang
 
-        theme = st.radio(
+        theme_label = st.radio(
             t("sidebar_theme"),
             [t("light"), t("dark")],
             index=0 if st.session_state["theme"] == "light" else 1,
             horizontal=True,
+            key="theme_radio",
         )
-        st.session_state["theme"] = "light" if theme == t("light") else "dark"
+        st.session_state["theme"] = (
+            "light" if theme_label == t("light") else "dark"
+        )
 
-        style = st.selectbox(t("sidebar_style"), list(PAINTER_STYLES.keys()), index=list(PAINTER_STYLES.keys()).index(
-            st.session_state["painter_style"]))
+        style = st.selectbox(
+            t("sidebar_style"),
+            list(PAINTER_STYLES.keys()),
+            index=list(PAINTER_STYLES.keys()).index(
+                st.session_state["painter_style"]
+            ),
+            key="style_select",
+        )
         st.session_state["painter_style"] = style
-        if st.button("🎰 " + t("sidebar_jackpot")):
-            st.session_state["painter_style"] = random.choice(list(PAINTER_STYLES.keys()))
-            st.experimental_rerun()
+        if st.button("🎰 " + t("sidebar_jackpot"), key="jackpot_button"):
+            st.session_state["painter_style"] = random.choice(
+                list(PAINTER_STYLES.keys())
+            )
+            st.rerun()
 
         st.markdown("---")
         st.markdown(f"### 🔐 {t('sidebar_api_keys')}")
 
-        def key_row(provider_key: str, label_key: str, env_var: str):
+        def key_row(provider_key: str, label_key: str, env_var: str, row_key: str):
             env_val = llm_manager.env_keys.get(provider_key)
             st.caption(f"{t(label_key)} ({env_var})")
             col1, col2 = st.columns([3, 2])
@@ -421,29 +483,52 @@ def render_sidebar(llm_manager: LLMProviderManager):
                     api_val = st.text_input(
                         t("api_enter"),
                         type="password",
-                        key=f"api_{provider_key}",
+                        key=f"api_{provider_key}_{row_key}",
                     )
                     if api_val:
                         st.session_state["api_keys"][provider_key] = api_val
             with col2:
                 effective = llm_manager.get_effective_key(provider_key)
-                status_class = "wow-chip-ok" if effective else "wow-chip-bad"
+                status_class = (
+                    "wow-chip-ok" if effective else "wow-chip-bad"
+                )
                 status_label = "ON" if effective else "OFF"
-                st.markdown(f'<span class="wow-badge {status_class}">{status_label}</span>',
-                            unsafe_allow_html=True)
+                st.markdown(
+                    f'<span class="wow-badge {status_class}">{status_label}</span>',
+                    unsafe_allow_html=True,
+                )
 
-        key_row("openai", "provider_openai", "OPENAI_API_KEY")
-        key_row("gemini", "provider_gemini", "GEMINI_API_KEY")
-        key_row("anthropic", "provider_anthropic", "ANTHROPIC_API_KEY")
-        key_row("grok", "provider_grok", "GROK_API_KEY")
+        key_row("openai", "provider_openai", "OPENAI_API_KEY", "row1")
+        key_row("gemini", "provider_gemini", "GEMINI_API_KEY", "row2")
+        key_row("anthropic", "provider_anthropic", "ANTHROPIC_API_KEY", "row3")
+        key_row("grok", "provider_grok", "GROK_API_KEY", "row4")
 
         st.markdown("---")
         st.markdown(f"### 🤖 {t('sidebar_llm_settings')}")
-        model = st.selectbox(t("model"), MODEL_OPTIONS, index=0)
+        model = st.selectbox(
+            t("model"),
+            MODEL_OPTIONS,
+            index=0,
+            key="global_model_select",
+        )
         st.session_state["global_model"] = model
-        max_tokens = st.number_input(t("max_tokens"), min_value=256, max_value=120000, value=12000, step=256)
+        max_tokens = st.number_input(
+            t("max_tokens"),
+            min_value=256,
+            max_value=120000,
+            value=12000,
+            step=256,
+            key="global_max_tokens_input",
+        )
         st.session_state["global_max_tokens"] = int(max_tokens)
-        temperature = st.slider(t("temperature"), min_value=0.0, max_value=1.0, value=0.2, step=0.05)
+        temperature = st.slider(
+            t("temperature"),
+            min_value=0.0,
+            max_value=1.0,
+            value=0.2,
+            step=0.05,
+            key="global_temperature_slider",
+        )
         st.session_state["global_temperature"] = float(temperature)
 
 
@@ -454,7 +539,10 @@ def render_status_header(llm_manager: LLMProviderManager):
     col1, col2, col3 = st.columns(3)
 
     with col1:
-        any_api = any(llm_manager.get_effective_key(p) for p in ["openai", "gemini", "anthropic", "grok"])
+        any_api = any(
+            llm_manager.get_effective_key(p)
+            for p in ["openai", "gemini", "anthropic", "grok"]
+        )
         cls = "wow-chip-ok" if any_api else "wow-chip-bad"
         label = "OK" if any_api else "Missing"
         st.markdown(
@@ -490,7 +578,7 @@ def render_dashboard_tab():
         return
 
     df = pd.DataFrame(logs)
-    with st.expander("Raw run log"):
+    with st.expander("Raw run log", expanded=False):
         st.dataframe(df, use_container_width=True)
 
     col1, col2, col3 = st.columns(3)
@@ -499,9 +587,11 @@ def render_dashboard_tab():
     with col2:
         st.metric("Unique agents", df["agent_id"].nunique())
     with col3:
-        st.metric("Total tokens (if reported)", int(df["tokens_used"].fillna(0).sum()))
+        st.metric(
+            "Total tokens (if reported)",
+            int(df["tokens_used"].fillna(0).sum()),
+        )
 
-    # Tokens by agent
     if "tokens_used" in df.columns:
         chart_data = (
             df.groupby("agent_id")["tokens_used"]
@@ -522,7 +612,6 @@ def render_dashboard_tab():
         )
         st.altair_chart(chart, use_container_width=True)
 
-    # Runs over time
     if "timestamp" in df.columns:
         st.markdown("#### Runs over time")
         chart2 = (
@@ -544,15 +633,12 @@ def render_dashboard_tab():
 def render_agent_runner_tab(executor: AgentExecutor):
     st.markdown("### 🧠 " + t("tab_agents"))
 
-    # Document upload / paste
-    if "uploaded_docs_raw" not in st.session_state:
-        st.session_state["uploaded_docs_raw"] = []
-
     with st.expander("📁 Upload or paste submission materials", expanded=False):
         files = st.file_uploader(
             "Upload PDFs / text files",
             type=["pdf", "txt", "md"],
             accept_multiple_files=True,
+            key="doc_uploader",
         )
         if files:
             for f in files:
@@ -563,18 +649,29 @@ def render_agent_runner_tab(executor: AgentExecutor):
                     except AttributeError:
                         text = content
                     st.session_state["uploaded_docs_raw"].append(
-                        {"name": f.name, "size": f.size, "content": text}
+                        {
+                            "name": f.name,
+                            "size": getattr(f, "size", len(text)),
+                            "content": text,
+                        }
                     )
                     st.success(f"Loaded {f.name}")
                 except Exception as e:
                     st.error(f"Error reading {f.name}: {e}")
 
-        paste = st.text_area("Paste text", height=150)
-        if st.button("Save pasted as document"):
+        paste = st.text_area(
+            "Paste text",
+            height=150,
+            key="doc_paste_area",
+        )
+        if st.button("Save pasted as document", key="doc_paste_save"):
             if paste.strip():
                 st.session_state["uploaded_docs_raw"].append(
-                    {"name": f"Pasted-{len(st.session_state['uploaded_docs_raw'])+1}", "size": len(paste),
-                     "content": paste}
+                    {
+                        "name": f"Pasted-{len(st.session_state['uploaded_docs_raw'])+1}",
+                        "size": len(paste),
+                        "content": paste,
+                    }
                 )
                 st.success("Pasted content saved.")
             else:
@@ -582,23 +679,26 @@ def render_agent_runner_tab(executor: AgentExecutor):
 
         docs = st.session_state["uploaded_docs_raw"]
         if docs:
-            st.markdown("**Loaded documents:**")
+            st.markdown("**Loaded documents (last 5):**")
             for d in docs[-5:]:
-                st.markdown(f"- {d['name']} ({len(d['content'])} chars)")
+                st.markdown(
+                    f"- {d['name']} ({len(d['content'])} characters)"
+                )
 
-    # Agent selection
     agents = executor.list_agents()
     if not agents:
         st.error("No agents found in agents.yaml")
         return
 
     agent_labels = [
-        f"[#{a.get('skill_number','?')}] {a.get('name','')} ({a['id']})" for a in agents
+        f"[#{a.get('skill_number','?')}] {a.get('name','')} ({a['id']})"
+        for a in agents
     ]
     idx = st.selectbox(
         t("agent_select"),
         list(range(len(agents))),
         format_func=lambda i: agent_labels[i],
+        key="agent_selectbox",
     )
     agent_cfg = agents[idx]
 
@@ -609,35 +709,43 @@ def render_agent_runner_tab(executor: AgentExecutor):
         st.markdown(f"**Description:** {agent_cfg.get('description','')}")
         st.markdown("**System prompt (truncated):**")
         sys_prompt = agent_cfg.get("system_prompt", "")
-        st.code(textwrap.shorten(sys_prompt, width=1200, placeholder="..."))
+        st.code(
+            textwrap.shorten(sys_prompt, width=1200, placeholder="..."),
+            language="markdown",
+        )
 
-    # Input source
     col_a, col_b = st.columns([2, 1])
     with col_b:
-        use_last = st.checkbox(t("use_last_output"), value=False)
-    default_input = ""
+        use_last = st.checkbox(
+            t("use_last_output"),
+            value=False,
+            key="use_last_output_checkbox",
+        )
+
+    docs = st.session_state.get("uploaded_docs_raw", [])
+    merged_docs = "\n\n".join(d["content"] for d in docs)
+    default_input = textwrap.shorten(
+        merged_docs,
+        width=8000,
+        placeholder="\n\n[TRUNCATED DOCUMENT CONTENT]\n",
+    )
     if use_last and st.session_state["last_agent_output"]:
         default_input = st.session_state["last_agent_output"]
-    else:
-        # Default: concat docs (trimmed)
-        docs = st.session_state.get("uploaded_docs_raw", [])
-        merged = "\n\n".join(d["content"] for d in docs)
-        default_input = textwrap.shorten(merged, width=8000, placeholder="\n\n[TRUNCATED DOCUMENT CONTENT]\n")
 
     with col_a:
         user_input = st.text_area(
             t("agent_input"),
             value=default_input,
             height=220,
+            key="agent_input_area",
         )
 
-    # Override model / params
     with st.expander("Override model & parameters (optional)", expanded=False):
         model_override = st.selectbox(
             "Model override",
             ["(use agent default)"] + MODEL_OPTIONS,
             index=0,
-            key="agent_model_override",
+            key="agent_model_override_select",
         )
         if model_override == "(use agent default)":
             model_override = None
@@ -648,6 +756,7 @@ def render_agent_runner_tab(executor: AgentExecutor):
             max_value=120000,
             value=st.session_state.get("global_max_tokens", 12000),
             step=256,
+            key="agent_max_tokens_input",
         )
         temp_override = st.slider(
             "Temperature (blank = global default)",
@@ -655,9 +764,10 @@ def render_agent_runner_tab(executor: AgentExecutor):
             max_value=1.0,
             value=st.session_state.get("global_temperature", 0.2),
             step=0.05,
+            key="agent_temp_slider",
         )
 
-    if st.button("🚀 " + t("run_agent"), type="primary"):
+    if st.button("🚀 " + t("run_agent"), type="primary", key="run_agent_button"):
         try:
             with st.spinner("Running agent..."):
                 res = executor.execute(
@@ -669,10 +779,9 @@ def render_agent_runner_tab(executor: AgentExecutor):
                 )
             st.session_state["last_agent_output"] = res["output"]
 
-            # Log
             st.session_state["run_log"].append(
                 {
-                    "timestamp": pd_timestamp_now(),  # defined below
+                    "timestamp": pd_timestamp_now(),
                     "agent_id": agent_cfg["id"],
                     "model": res["model"],
                     "tokens_used": res.get("tokens_used"),
@@ -682,11 +791,15 @@ def render_agent_runner_tab(executor: AgentExecutor):
             )
 
             st.success("Agent executed.")
-            render_agent_output(res, agent_cfg)
+            render_agent_output(
+                res,
+                agent_cfg,
+                show_metrics=True,
+                base_key="agent_output_current",
+            )
         except Exception as e:
             st.error(f"Error during agent execution: {e}")
 
-    # Always show latest output if exists
     if st.session_state.get("last_agent_output"):
         with st.expander("Latest output", expanded=True):
             render_agent_output(
@@ -699,10 +812,16 @@ def render_agent_runner_tab(executor: AgentExecutor):
                 },
                 agent_cfg,
                 show_metrics=False,
+                base_key="agent_output_latest",
             )
 
 
-def render_agent_output(result: Dict[str, Any], agent_cfg: Dict[str, Any], show_metrics: bool = True):
+def render_agent_output(
+    result: Dict[str, Any],
+    agent_cfg: Dict[str, Any],
+    show_metrics: bool = True,
+    base_key: str = "agent_output",
+):
     if show_metrics:
         col1, col2, col3 = st.columns(3)
         with col1:
@@ -710,7 +829,10 @@ def render_agent_output(result: Dict[str, Any], agent_cfg: Dict[str, Any], show_
         with col2:
             st.metric("Tokens", result.get("tokens_used", 0) or 0)
         with col3:
-            st.metric("Duration (s)", round(result.get("duration_seconds", 0) or 0, 2))
+            st.metric(
+                "Duration (s)",
+                round(result.get("duration_seconds", 0) or 0, 2),
+            )
 
     tab1, tab2 = st.tabs([t("output_markdown"), t("output_text")])
     with tab1:
@@ -720,8 +842,12 @@ def render_agent_output(result: Dict[str, Any], agent_cfg: Dict[str, Any], show_
             t("output_text"),
             value=result.get("output", ""),
             height=260,
+            key=f"{base_key}_text_area",
         )
-        if st.button("💾 " + t("save_for_next")):
+        if st.button(
+            "💾 " + t("save_for_next"),
+            key=f"{base_key}_save_button",
+        ):
             st.session_state["last_agent_output"] = edited
             st.success("Saved for next agent input.")
 
@@ -729,22 +855,10 @@ def render_agent_output(result: Dict[str, Any], agent_cfg: Dict[str, Any], show_
 # ------------- AI NOTE KEEPER TAB --------------------------------------------
 
 def format_note_with_coral_keywords(text: str) -> str:
-    # Basic structure; LLM will improve later if user wants.
     lines = [l.strip() for l in text.splitlines()]
     bullets = [f"- {l}" for l in lines if l]
     md = "\n".join(bullets)
     return md
-
-
-def highlight_keywords(note: str, keywords: List[str], color: str) -> str:
-    # naive keyword replacement
-    out = note
-    for kw in sorted(set(k.strip() for k in keywords if k.strip()), key=len, reverse=True):
-        out = out.replace(
-            kw,
-            f'<span style="color:{color}; font-weight:600;">{kw}</span>',
-        )
-    return out
 
 
 def run_note_llm(
@@ -758,34 +872,37 @@ def run_note_llm(
     system_prompt = ""
     if magic == "format":
         system_prompt = (
-            "You are an expert technical editor. Clean and reformat this note into well-structured markdown with "
-            "clear headings, bullet lists, and a short summary. Do not invent new facts."
+            "You are an expert technical editor. Clean and reformat this note into "
+            "well-structured markdown with clear headings, bullet lists, and a short "
+            "summary. Do not invent new facts."
         )
     elif magic == "keywords":
         kws = extra.get("keywords", [])
         color = extra.get("color", "coral")
         system_prompt = (
-            "You are a highlighting engine. Given the note and a list of keywords, return markdown where each exact "
-            f"keyword is wrapped in <span style='color:{color}; font-weight:600;'>keyword</span>. Do not change other text."
-            f"\n\nKeywords: {', '.join(kws)}"
+            "You are a highlighting engine. Given the note and a list of keywords, "
+            "return markdown where each exact keyword is wrapped in "
+            f\"<span style='color:{color}; font-weight:600;'>keyword</span>.\" "
+            "Do not change other text.\n\n"
+            f"Keywords: {', '.join(kws)}"
         )
     elif magic == "summary":
         system_prompt = "Summarize the note into concise bullet points and a short abstract, in markdown."
     elif magic == "translate":
         system_prompt = (
-            "Detect if the note is in English or Traditional Chinese and translate it to the OTHER language. "
-            "Keep markdown formatting."
+            "Detect if the note is in English or Traditional Chinese and translate "
+            "it to the OTHER language. Keep markdown formatting."
         )
     elif magic == "expand":
         system_prompt = (
-            "Expand and elaborate the note, adding clarifying explanations and examples, but keep original structure. "
-            "Output markdown."
+            "Expand and elaborate the note, adding clarifying explanations and "
+            "examples, but keep the original structure. Output markdown."
         )
     elif magic == "actions":
         system_prompt = (
-            "Extract and list all clear action items from the note. For each action, provide: "
-            "1) action statement, 2) owner if mentioned, 3) due date if mentioned, 4) priority if inferable."
-            "Output as a markdown task list."
+            "Extract and list all clear action items from the note. For each action, "
+            "provide: 1) action statement, 2) owner if mentioned, 3) due date if "
+            "mentioned, 4) priority if inferable. Output as a markdown task list."
         )
     else:
         return note
@@ -795,10 +912,7 @@ def run_note_llm(
         {"role": "user", "content": note},
     ]
     resp = llm_manager.chat_completion(
-        model=model,
-        messages=messages,
-        max_tokens=4096,
-        temperature=0.1,
+        model=model, messages=messages, max_tokens=4096, temperature=0.1
     )
     return resp["content"]
 
@@ -808,16 +922,21 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
 
     col1, col2 = st.columns([2, 1])
     with col1:
-        raw = st.text_area(t("notes_paste"), height=200)
+        raw = st.text_area(
+            t("notes_paste"),
+            height=200,
+            key="notes_raw_paste",
+        )
     with col2:
-        if st.button("✨ " + t("notes_transform")):
+        if st.button("✨ " + t("notes_transform"), key="notes_transform_button"):
             if raw.strip():
-                st.session_state["note_content"] = format_note_with_coral_keywords(raw)
+                st.session_state["note_content"] = format_note_with_coral_keywords(
+                    raw
+                )
             else:
                 st.warning("Nothing to transform.")
 
     if not st.session_state["note_content"] and raw.strip():
-        # initialize if user typed but didn't click
         st.session_state["note_content"] = format_note_with_coral_keywords(raw)
 
     st.markdown("---")
@@ -826,23 +945,29 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
     model = st.selectbox(
         t("notes_model"),
         MODEL_OPTIONS,
-        index=MODEL_OPTIONS.index(st.session_state.get("global_model", MODEL_OPTIONS[0])),
+        index=MODEL_OPTIONS.index(
+            st.session_state.get("global_model", MODEL_OPTIONS[0])
+        ),
         key="notes_model_select",
     )
 
-    view_mode = st.radio(
+    view_mode_label = st.radio(
         t("notes_view_mode"),
         [t("view_markdown"), t("view_text")],
         index=0 if st.session_state["note_view_mode"] == "markdown" else 1,
         horizontal=True,
+        key="notes_view_mode_radio",
     )
-    st.session_state["note_view_mode"] = "markdown" if view_mode == t("view_markdown") else "text"
+    st.session_state["note_view_mode"] = (
+        "markdown" if view_mode_label == t("view_markdown") else "text"
+    )
 
     if st.session_state["note_view_mode"] == "markdown":
         edited = st.text_area(
             "Markdown",
             value=st.session_state["note_content"],
             height=260,
+            key="notes_markdown_area",
         )
         st.session_state["note_content"] = edited
         st.markdown("---")
@@ -853,6 +978,7 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
             "Text",
             value=st.session_state["note_content"],
             height=260,
+            key="notes_text_area",
         )
         st.session_state["note_content"] = text_view
 
@@ -861,7 +987,10 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
 
     col_a, col_b = st.columns(2)
     with col_a:
-        if st.button("🎯 " + t("magic_format")):
+        if st.button(
+            "🎯 " + t("magic_format"),
+            key="magic_format_button",
+        ):
             with st.spinner("Formatting note..."):
                 st.session_state["note_content"] = run_note_llm(
                     llm_manager,
@@ -869,7 +998,10 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                     "format",
                     model,
                 )
-        if st.button("🧠 " + t("magic_summary")):
+        if st.button(
+            "🧠 " + t("magic_summary"),
+            key="magic_summary_button",
+        ):
             with st.spinner("Summarizing note..."):
                 st.session_state["note_content"] = run_note_llm(
                     llm_manager,
@@ -877,7 +1009,10 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                     "summary",
                     model,
                 )
-        if st.button("🌐 " + t("magic_translate")):
+        if st.button(
+            "🌐 " + t("magic_translate"),
+            key="magic_translate_button",
+        ):
             with st.spinner("Translating note..."):
                 st.session_state["note_content"] = run_note_llm(
                     llm_manager,
@@ -886,9 +1021,20 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                     model,
                 )
     with col_b:
-        kw_str = st.text_input(t("keywords_input"), "")
-        kw_color = st.color_picker(t("keyword_color"), value="#FF7F50")  # coral default
-        if st.button("🔎 " + t("magic_keywords")):
+        kw_str = st.text_input(
+            t("keywords_input"),
+            "",
+            key="magic_keywords_input",
+        )
+        kw_color = st.color_picker(
+            t("keyword_color"),
+            value="#FF7F50",
+            key="magic_keywords_color",
+        )
+        if st.button(
+            "🔎 " + t("magic_keywords"),
+            key="magic_keywords_button",
+        ):
             kws = [k.strip() for k in kw_str.split(",") if k.strip()]
             if not kws:
                 st.warning("No keywords entered.")
@@ -901,7 +1047,10 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                         model,
                         extra={"keywords": kws, "color": kw_color},
                     )
-        if st.button("📈 " + t("magic_expand")):
+        if st.button(
+            "📈 " + t("magic_expand"),
+            key="magic_expand_button",
+        ):
             with st.spinner("Expanding note..."):
                 st.session_state["note_content"] = run_note_llm(
                     llm_manager,
@@ -909,7 +1058,10 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                     "expand",
                     model,
                 )
-        if st.button("✅ " + t("magic_actions")):
+        if st.button(
+            "✅ " + t("magic_actions"),
+            key="magic_actions_button",
+        ):
             with st.spinner("Extracting action items..."):
                 st.session_state["note_content"] = run_note_llm(
                     llm_manager,
@@ -919,10 +1071,138 @@ def render_note_keeper_tab(llm_manager: LLMProviderManager):
                 )
 
 
+# ------------- CONFIG EDITOR TAB (SKILL.md & agents.yaml) --------------------
+
+def render_config_tab(executor: AgentExecutor):
+    st.markdown("### 🧩 " + t("tab_config"))
+    col1, col2 = st.columns(2)
+
+    # ---- SKILL.md ----
+    with col1:
+        st.markdown(f"#### 📘 {t('config_skill_section')}")
+        uploaded_skill = st.file_uploader(
+            f"{t('config_upload')} SKILL.md",
+            type=["md"],
+            key="skill_uploader",
+        )
+        if uploaded_skill is not None:
+            try:
+                content = uploaded_skill.read().decode("utf-8", errors="ignore")
+                st.session_state["skill_md_text"] = content
+                st.success("Loaded SKILL.md from upload.")
+            except Exception as e:
+                st.error(f"Error loading SKILL.md: {e}")
+
+        skill_text = st.text_area(
+            "SKILL.md content",
+            value=st.session_state.get("skill_md_text", ""),
+            height=360,
+            key="skill_md_editor",
+        )
+        st.session_state["skill_md_text"] = skill_text
+
+        col_s1, col_s2, col_s3 = st.columns(3)
+        with col_s1:
+            if st.button(
+                t("config_save") + " (SKILL.md)",
+                key="skill_save_button",
+            ):
+                try:
+                    Path("SKILL.md").write_text(skill_text, encoding="utf-8")
+                    st.success("Saved SKILL.md to workspace.")
+                except Exception as e:
+                    st.error(f"Error saving SKILL.md: {e}")
+        with col_s2:
+            st.download_button(
+                t("config_download") + " SKILL.md",
+                data=skill_text.encode("utf-8"),
+                file_name="SKILL.md",
+                mime="text/markdown",
+                key="skill_download_button",
+            )
+        with col_s3:
+            if st.button(
+                t("config_reload") + " (SKILL.md)",
+                key="skill_reload_button",
+            ):
+                st.session_state["skill_md_text"] = load_text_file("SKILL.md")
+                st.experimental_rerun()
+
+    # ---- agents.yaml ----
+    with col2:
+        st.markdown(f"#### 📑 {t('config_agents_section')}")
+        uploaded_agents = st.file_uploader(
+            f"{t('config_upload')} agents.yaml",
+            type=["yaml", "yml"],
+            key="agents_uploader",
+        )
+        if uploaded_agents is not None:
+            try:
+                content = uploaded_agents.read().decode("utf-8", errors="ignore")
+                # Validate YAML before storing
+                _ = yaml.safe_load(content)
+                st.session_state["agents_yaml_text"] = content
+                st.success("Loaded agents.yaml from upload and validated YAML.")
+            except Exception as e:
+                st.error(f"Error loading agents.yaml: {e}")
+
+        agents_text = st.text_area(
+            "agents.yaml content",
+            value=st.session_state.get("agents_yaml_text", ""),
+            height=360,
+            key="agents_yaml_editor",
+        )
+        st.session_state["agents_yaml_text"] = agents_text
+
+        col_a1, col_a2, col_a3 = st.columns(3)
+        with col_a1:
+            if st.button(
+                t("config_save") + " (agents.yaml)",
+                key="agents_save_button",
+            ):
+                try:
+                    parsed = yaml.safe_load(agents_text)
+                    Path("agents.yaml").write_text(
+                        agents_text, encoding="utf-8"
+                    )
+                    st.session_state["agents_config"] = parsed
+                    executor.update_config(parsed)
+                    st.success(
+                        "Saved agents.yaml and reloaded agent configuration."
+                    )
+                except Exception as e:
+                    st.error(f"Error saving agents.yaml: {e}")
+        with col_a2:
+            st.download_button(
+                t("config_download") + " agents.yaml",
+                data=agents_text.encode("utf-8"),
+                file_name="agents.yaml",
+                mime="text/yaml",
+                key="agents_download_button",
+            )
+        with col_a3:
+            if st.button(
+                t("config_reload") + " (agents.yaml)",
+                key="agents_reload_button",
+            ):
+                new_text = load_text_file("agents.yaml")
+                if new_text:
+                    try:
+                        parsed = yaml.safe_load(new_text)
+                        st.session_state["agents_yaml_text"] = new_text
+                        st.session_state["agents_config"] = parsed
+                        executor.update_config(parsed)
+                        st.success("Reloaded agents.yaml from file.")
+                        st.experimental_rerun()
+                    except Exception as e:
+                        st.error(f"Error parsing agents.yaml: {e}")
+                else:
+                    st.warning("agents.yaml file not found in workspace.")
+
+
 # ------------- UTIL ----------------------------------------------------------
 
 def pd_timestamp_now():
-    # tiny helper without importing pandas at top-level
     import pandas as _pd
     return _pd.Timestamp.utcnow()
 
@@ -935,16 +1215,25 @@ def main():
     apply_theme()
 
     llm_manager = LLMProviderManager()
-    executor = AgentExecutor(llm_manager=llm_manager, agents_config=st.session_state["agents_config"])
+    executor = AgentExecutor(
+        llm_manager=llm_manager,
+        agents_config=st.session_state["agents_config"],
+    )
 
-    # Wrap main content for background CSS
     st.markdown('<div class="main-wrapping-container">', unsafe_allow_html=True)
 
     render_sidebar(llm_manager)
     st.title(t("app_title"))
     render_status_header(llm_manager)
 
-    tabs = st.tabs([t("tab_agents"), t("tab_dashboard"), t("tab_notes")])
+    tabs = st.tabs(
+        [
+            t("tab_agents"),
+            t("tab_dashboard"),
+            t("tab_notes"),
+            t("tab_config"),
+        ]
+    )
 
     with tabs[0]:
         render_agent_runner_tab(executor)
@@ -952,6 +1241,8 @@ def main():
         render_dashboard_tab()
     with tabs[2]:
         render_note_keeper_tab(llm_manager)
+    with tabs[3]:
+        render_config_tab(executor)
 
     st.markdown("</div>", unsafe_allow_html=True)
 
