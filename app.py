@@ -860,7 +860,6 @@ def format_note_with_coral_keywords(text: str) -> str:
     md = "\n".join(bullets)
     return md
 
-
 def run_note_llm(
     llm_manager: LLMProviderManager,
     note: str,
@@ -870,40 +869,50 @@ def run_note_llm(
 ) -> str:
     extra = extra or {}
     system_prompt = ""
+
     if magic == "format":
         system_prompt = (
             "You are an expert technical editor. Clean and reformat this note into "
             "well-structured markdown with clear headings, bullet lists, and a short "
             "summary. Do not invent new facts."
         )
+
     elif magic == "keywords":
         kws = extra.get("keywords", [])
         color = extra.get("color", "coral")
+        # NOTE: valid f-string, no backslashes before quotes
         system_prompt = (
             "You are a highlighting engine. Given the note and a list of keywords, "
             "return markdown where each exact keyword is wrapped in "
-            f\"<span style='color:{color}; font-weight:600;'>keyword</span>.\" "
+            f"<span style='color:{color}; font-weight:600;'>keyword</span>. "
             "Do not change other text.\n\n"
             f"Keywords: {', '.join(kws)}"
         )
+
     elif magic == "summary":
-        system_prompt = "Summarize the note into concise bullet points and a short abstract, in markdown."
+        system_prompt = (
+            "Summarize the note into concise bullet points and a short abstract, in markdown."
+        )
+
     elif magic == "translate":
         system_prompt = (
             "Detect if the note is in English or Traditional Chinese and translate "
             "it to the OTHER language. Keep markdown formatting."
         )
+
     elif magic == "expand":
         system_prompt = (
             "Expand and elaborate the note, adding clarifying explanations and "
             "examples, but keep the original structure. Output markdown."
         )
+
     elif magic == "actions":
         system_prompt = (
             "Extract and list all clear action items from the note. For each action, "
             "provide: 1) action statement, 2) owner if mentioned, 3) due date if "
             "mentioned, 4) priority if inferable. Output as a markdown task list."
         )
+
     else:
         return note
 
@@ -912,10 +921,12 @@ def run_note_llm(
         {"role": "user", "content": note},
     ]
     resp = llm_manager.chat_completion(
-        model=model, messages=messages, max_tokens=4096, temperature=0.1
+        model=model,
+        messages=messages,
+        max_tokens=4096,
+        temperature=0.1,
     )
     return resp["content"]
-
 
 def render_note_keeper_tab(llm_manager: LLMProviderManager):
     st.markdown("### 📝 " + t("tab_notes"))
